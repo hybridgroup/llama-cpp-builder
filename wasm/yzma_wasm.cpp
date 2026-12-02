@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#define YZMA_ABI_VERSION 15
+#define YZMA_ABI_VERSION 16
 
 // Error codes. These are also in the Go code.
 enum {
@@ -1472,12 +1472,15 @@ int yzma_encode_batch(int ctx, const int * tokens, const int * pos, const int * 
 
 // process_batch makes a llama_batch_ext and runs llama_process. pos has n_pos
 // positions for each entry, 1 or 4. A token of -1 is an entry with no token.
-// order, group, embd and desc can be null. desc has 4 values for each entry:
+// span is the pool span id of each entry, 0 is none. span_types[k - 1] is the
+// type of span k. order, span, span_types, scope, embd and desc can be null.
+// desc has 4 values for each entry:
 // the offset and the length in embd of the token embedding, and then of the
 // state embedding. A length of 0 is none.
 static int process_batch(int ctx, int type, const int * tokens, const int * pos, int n_pos,
                          const int * n_seq_id, const int * seq_ids, int n_seq_max,
-                         const signed char * outputs, const int * order, const int * group,
+                         const signed char * outputs, const int * order, const int * span,
+                         const int * span_types, int n_span_types, const int * scope,
                          const float * embd, const int * desc, int n_tokens) {
     llama_context * c = contexts.get(ctx);
     if (c == nullptr) {
@@ -1492,6 +1495,16 @@ static int process_batch(int ctx, int type, const int * tokens, const int * pos,
     if (n_pos != 1 && n_pos != 4) {
         set_error("an entry has 1 or 4 positions, got %d", n_pos);
         return YZMA_ERR_GENERIC;
+    }
+    if (n_span_types < 0 || (n_span_types > 0 && span_types == nullptr)) {
+        set_error("bad span types, got %d", n_span_types);
+        return YZMA_ERR_GENERIC;
+    }
+    for (int i = 0; order != nullptr && i < n_tokens; i++) {
+        if (order[i] != 0) {
+            set_error("the decision order is replaced by pool spans, use yzma_process_span");
+            return YZMA_ERR_GENERIC;
+        }
     }
 
     llama_batch_ext * batch = llama_batch_ext_init(c);
@@ -1541,15 +1554,23 @@ static int process_batch(int ctx, int type, const int * tokens, const int * pos,
         }
         ok = ok && llama_batch_ext_set_pos(batch, idx, p);
         ok = ok && llama_batch_ext_set_output_logits(batch, idx, outputs[i] != 0);
-        if (ok && order != nullptr) {
-            ok = llama_batch_ext_set_decision_order(batch, idx, (enum llama_decision_order) order[i]);
+        if (ok && span != nullptr && span[i] != 0) {
+            ok = llama_batch_ext_set_pool_span(batch, idx, span[i]);
         }
-        if (ok && group != nullptr) {
-            ok = llama_batch_ext_set_decision_group(batch, idx, group[i]);
+        if (ok && scope != nullptr) {
+            ok = llama_batch_ext_set_attn_scope(batch, idx, scope[i]);
         }
         if (!ok) {
             llama_batch_ext_free(batch);
             set_error("the batch rejected entry %d", i);
+            return YZMA_ERR_GENERIC;
+        }
+    }
+
+    for (int k = 0; k < n_span_types; k++) {
+        if (!llama_batch_ext_set_pool_span_type(batch, k + 1, (enum llama_pool_span_type) span_types[k])) {
+            llama_batch_ext_free(batch);
+            set_error("the batch rejected type %d of span %d", span_types[k], k + 1);
             return YZMA_ERR_GENERIC;
         }
     }
@@ -1563,12 +1584,12 @@ static int process_batch(int ctx, int type, const int * tokens, const int * pos,
 }
 
 // yzma_process makes a llama_batch_ext out of the same arrays as yzma_decode_batch
-// and runs llama_process. order holds the decision order of each token, or is 0.
+// and runs llama_process. order must be 0 or all zero since ABI 16.
 int yzma_process(int ctx, int type, const int * tokens, const int * pos, const int * n_seq_id,
                  const int * seq_ids, int n_seq_max, const signed char * outputs, const int * order,
                  int n_tokens) {
     return process_batch(ctx, type, tokens, pos, 1, n_seq_id, seq_ids, n_seq_max, outputs, order,
-                         nullptr, nullptr, nullptr, n_tokens);
+                         nullptr, nullptr, 0, nullptr, nullptr, nullptr, n_tokens);
 }
 
 // yzma_process_embd is yzma_process for entries that can have embeddings, with
@@ -1577,17 +1598,45 @@ int yzma_process_embd(int ctx, int type, const int * tokens, const int * pos, co
                       const int * seq_ids, int n_seq_max, const signed char * outputs, const int * order,
                       const float * embd, const int * desc, int n_tokens) {
     return process_batch(ctx, type, tokens, pos, 4, n_seq_id, seq_ids, n_seq_max, outputs, order,
-                         nullptr, embd, desc, n_tokens);
+                         nullptr, nullptr, 0, nullptr, embd, desc, n_tokens);
 }
 
 // yzma_process_ext is yzma_process_embd with n_pos positions for each entry and
-// the decision group of each entry. group can be 0.
+// the attention scope of each entry. group can be 0.
 int yzma_process_ext(int ctx, int type, const int * tokens, const int * pos, int n_pos,
                      const int * n_seq_id, const int * seq_ids, int n_seq_max,
                      const signed char * outputs, const int * order, const int * group,
                      const float * embd, const int * desc, int n_tokens) {
     return process_batch(ctx, type, tokens, pos, n_pos, n_seq_id, seq_ids, n_seq_max, outputs, order,
-                         group, embd, desc, n_tokens);
+                         nullptr, nullptr, 0, group, embd, desc, n_tokens);
+}
+
+// yzma_process_span is yzma_process_ext with the pool span of each entry and
+// the type of each span. See process_batch.
+int yzma_process_span(int ctx, int type, const int * tokens, const int * pos, int n_pos,
+                      const int * n_seq_id, const int * seq_ids, int n_seq_max,
+                      const signed char * outputs, const int * span, const int * span_types,
+                      int n_span_types, const int * scope, const float * embd, const int * desc,
+                      int n_tokens) {
+    return process_batch(ctx, type, tokens, pos, n_pos, n_seq_id, seq_ids, n_seq_max, outputs, nullptr,
+                         span, span_types, n_span_types, scope, embd, desc, n_tokens);
+}
+
+// yzma_get_embeddings_pool_span copies n float values of the result of a span
+// of the last batch into out.
+int yzma_get_embeddings_pool_span(int ctx, int span, float * out, int n) {
+    llama_context * c = contexts.get(ctx);
+    if (c == nullptr) {
+        set_error("invalid context handle %d", ctx);
+        return YZMA_ERR_HANDLE;
+    }
+    const float * embd = llama_get_embeddings_pool_span(c, span);
+    if (embd == nullptr) {
+        set_error("context %d has no embeddings for span %d", ctx, span);
+        return YZMA_ERR_GENERIC;
+    }
+    memcpy(out, embd, (size_t) n * sizeof(float));
+    return n;
 }
 
 // yzma_get_embeddings_seq copies n float values of the embedding of a sequence
