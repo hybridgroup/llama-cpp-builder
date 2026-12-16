@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#define YZMA_ABI_VERSION 16
+#define YZMA_ABI_VERSION 17
 
 // Error codes. These are also in the Go code.
 enum {
@@ -753,6 +753,62 @@ int yzma_chat_apply_template(int model, const char * role, const char * content,
         return YZMA_ERR_GENERIC;
     }
     return n;
+}
+
+// yzma_chat_apply_template_n puts n messages into a chat format and copies the
+// result into buf. tmpl is the text or the name of a template. roles and
+// contents each hold n strings with a NUL byte after each one.
+int yzma_chat_apply_template_n(const char * tmpl, const char * roles, const char * contents, int n,
+                               int add_assistant, char * buf, int cap) {
+    if (tmpl == nullptr || n < 0 || (n > 0 && (roles == nullptr || contents == nullptr))) {
+        set_error("a chat needs a template and %d roles and contents", n);
+        return YZMA_ERR_GENERIC;
+    }
+
+    const std::vector<const char *> r = split_strings(roles, n);
+    const std::vector<const char *> c = split_strings(contents, n);
+    std::vector<llama_chat_message> chat((size_t) n);
+    for (int i = 0; i < n; i++) {
+        chat[(size_t) i] = { r[(size_t) i], c[(size_t) i] };
+    }
+
+    const int32_t got = llama_chat_apply_template(tmpl, chat.data(), chat.size(), add_assistant != 0, buf, cap);
+    if (got < 0) {
+        set_error("llama_chat_apply_template returned %d", got);
+        return YZMA_ERR_GENERIC;
+    }
+    if (got > cap) {
+        return YZMA_ERR_TOO_SMALL;
+    }
+    return got;
+}
+
+// yzma_chat_builtin_templates copies the names of the built-in chat templates
+// into buf with a NUL byte after each one, and gives the number of bytes.
+int yzma_chat_builtin_templates(char * buf, int cap) {
+    const int32_t count = llama_chat_builtin_templates(nullptr, 0);
+    if (count <= 0) {
+        return 0;
+    }
+
+    std::vector<const char *> names((size_t) count);
+    llama_chat_builtin_templates(names.data(), names.size());
+
+    size_t n = 0;
+    for (const char * name : names) {
+        n += strlen(name) + 1;
+    }
+    if ((size_t) cap < n) {
+        return YZMA_ERR_TOO_SMALL;
+    }
+
+    char * p = buf;
+    for (const char * name : names) {
+        const size_t len = strlen(name) + 1;
+        memcpy(p, name, len);
+        p += len;
+    }
+    return (int) n;
 }
 
 //
