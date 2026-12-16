@@ -603,6 +603,53 @@ int yzma_model_n_swa(int model) {
     return (int) llama_model_n_swa(m);
 }
 
+int yzma_model_n_layer_swa(int model) {
+    llama_model * m = models.get(model);
+    if (m == nullptr) {
+        set_error("invalid model handle %d", model);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) llama_model_n_layer_swa(m);
+}
+
+// yzma_model_dflash_variant gives -1 for a model that is not a DFlash draft.
+int yzma_model_dflash_variant(int model) {
+    llama_model * m = models.get(model);
+    if (m == nullptr) {
+        set_error("invalid model handle %d", model);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) llama_model_dflash_variant(m);
+}
+
+int yzma_model_dflash_selector_top_k(int model) {
+    llama_model * m = models.get(model);
+    if (m == nullptr) {
+        set_error("invalid model handle %d", model);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) llama_model_dflash_selector_top_k(m);
+}
+
+// yzma_model_target_layer_ids copies up to cap layer ids of the target model
+// that a draft model reads into out, and gives the number of ids.
+int yzma_model_target_layer_ids(int model, int * out, int cap) {
+    llama_model * m = models.get(model);
+    if (m == nullptr) {
+        set_error("invalid model handle %d", model);
+        return YZMA_ERR_HANDLE;
+    }
+    const int n = (int) llama_model_target_layer_ids_n(m);
+    const int32_t * ids = llama_model_target_layer_ids(m);
+    if (ids == nullptr) {
+        return 0;
+    }
+    for (int i = 0; i < n && i < cap; i++) {
+        out[i] = ids[i];
+    }
+    return n;
+}
+
 int yzma_model_n_cls_out(int model) {
     llama_model * m = models.get(model);
     if (m == nullptr) {
@@ -1338,6 +1385,19 @@ int yzma_token_to_piece(int vocab, int token, char * buf, int cap, int lstrip, i
     return llama_token_to_piece(v, (llama_token) token, buf, cap, lstrip, special != 0);
 }
 
+// yzma_detokenize copies the text of n tokens into buf. A negative result is
+// the negative of the number of bytes that buf needs.
+int yzma_detokenize(int vocab, const int * tokens, int n_tokens, char * buf, int cap,
+                    int remove_special, int unparse_special) {
+    const llama_vocab * v = vocabs.get(vocab);
+    if (v == nullptr) {
+        set_error("invalid vocab handle %d", vocab);
+        return YZMA_ERR_BAD_HANDLE;
+    }
+    return llama_detokenize(v, (const llama_token *) tokens, n_tokens, buf, cap,
+                            remove_special != 0, unparse_special != 0);
+}
+
 int yzma_vocab_is_eog(int vocab, int token) {
     const llama_vocab * v = vocabs.get(vocab);
     if (v == nullptr) {
@@ -1833,6 +1893,15 @@ int yzma_process_span(int ctx, int type, const int * tokens, const int * pos, in
                       int n_tokens) {
     return process_batch(ctx, type, tokens, pos, n_pos, n_seq_id, seq_ids, n_seq_max, outputs, nullptr,
                          span, span_types, n_span_types, scope, embd, desc, n_tokens);
+}
+
+int yzma_n_spans_max(int ctx) {
+    llama_context * c = contexts.get(ctx);
+    if (c == nullptr) {
+        set_error("invalid context handle %d", ctx);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) llama_n_spans_max(c);
 }
 
 // yzma_get_embeddings_pool_span copies n float values of the result of a span
@@ -3327,6 +3396,22 @@ int yzma_max_parallel_sequences(void) {
 
 int yzma_supports_gpu_offload(void) {
     return (int) llama_supports_gpu_offload();
+}
+
+int yzma_supports_mmap(void) {
+    return (int) llama_supports_mmap();
+}
+
+int yzma_supports_mlock(void) {
+    return (int) llama_supports_mlock();
+}
+
+int yzma_supports_rpc(void) {
+    return (int) llama_supports_rpc();
+}
+
+int yzma_flash_attn_type_name(int type, char * buf, int cap) {
+    return copy_string(llama_flash_attn_type_name((enum llama_flash_attn_type) type), buf, cap);
 }
 
 } // extern "C"
