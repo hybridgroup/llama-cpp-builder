@@ -216,6 +216,16 @@ void log_callback(ggml_log_level level, const char * text, void * /* user_data *
     fputs(text, stderr);
 }
 
+// mtmd_log_level is log_level for the messages of mtmd.
+int mtmd_log_level = GGML_LOG_LEVEL_WARN;
+
+void mtmd_log_callback(ggml_log_level level, const char * text, void * /* user_data */) {
+    if ((int) level < mtmd_log_level) {
+        return;
+    }
+    fputs(text, stderr);
+}
+
 // check_nmse is the normalized mean squared error of test against ref, which is
 // mse(ref, test) divided by mse(ref, 0). The same measure that the
 // test-backend-ops program of llama.cpp uses.
@@ -310,6 +320,11 @@ int yzma_last_error(char * buf, int cap) {
 void yzma_log_set_verbosity(int level) {
     log_level = level;
     llama_log_set(log_callback, nullptr);
+}
+
+void yzma_mtmd_log_set_verbosity(int level) {
+    mtmd_log_level = level;
+    mtmd_helper_log_set(mtmd_log_callback, nullptr);
 }
 
 // yzma_gpu_device copies the name of the first device that is not the CPU into
@@ -2486,8 +2501,8 @@ int yzma_abort_get(void) {
 // is the same as it is for text alone.
 //
 // The pixels must be RGB, three bytes for each one, with no padding between the
-// rows. A browser gets them from a canvas, so no image library goes into this
-// build.
+// rows. A browser gets them from a canvas. yzma_mtmd_helper_bitmap_init_from_buf
+// decodes the bytes of a file instead, with the decoders that mtmd links.
 //
 
 // yzma_mtmd_init_from_file loads the projector of a multimodal model.
@@ -2597,6 +2612,50 @@ void yzma_mtmd_bitmap_free(int bitmap) {
     }
 }
 
+// yzma_mtmd_helper_bitmap_init_from_buf makes a bitmap from the bytes of an
+// image or audio file, such as a JPEG or a WAV. A placeholder bitmap has the
+// size of the image and no pixels, which is enough to count tokens. Video is
+// not supported.
+int yzma_mtmd_helper_bitmap_init_from_buf(int mctx, const unsigned char * buf, int len, int placeholder) {
+    mtmd_context * c = mtmd_contexts.get(mctx);
+    if (c == nullptr) {
+        set_error("invalid mtmd handle %d", mctx);
+        return YZMA_ERR_HANDLE;
+    }
+    if (buf == nullptr || len <= 0) {
+        set_error("no media data");
+        return YZMA_ERR_GENERIC;
+    }
+
+    mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(c, buf, (size_t) len, placeholder != 0,
+                                                                    mtmd_helper_init_opt_default());
+    if (w.video_ctx != nullptr) {
+        mtmd_helper_video_free(w.video_ctx);
+        if (w.bitmap != nullptr) {
+            mtmd_bitmap_free(w.bitmap);
+        }
+        set_error("video is not supported");
+        return YZMA_ERR_GENERIC;
+    }
+    if (w.bitmap == nullptr) {
+        set_error("cannot decode %d bytes of media", len);
+        return YZMA_ERR_LOAD;
+    }
+    return bitmaps.add(w.bitmap);
+}
+
+// yzma_mtmd_bitmap_set_mergeable lets some models merge the bitmap with the
+// next mergeable bitmap.
+int yzma_mtmd_bitmap_set_mergeable(int bitmap, int mergeable) {
+    mtmd_bitmap * b = bitmaps.get(bitmap);
+    if (b == nullptr) {
+        set_error("invalid bitmap handle %d", bitmap);
+        return YZMA_ERR_HANDLE;
+    }
+    mtmd_bitmap_set_mergeable(b, mergeable != 0);
+    return YZMA_OK;
+}
+
 int yzma_mtmd_input_chunks_init(void) {
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
     if (chunks == nullptr) {
@@ -2688,6 +2747,27 @@ int yzma_mtmd_helper_eval_chunks(int mctx, int ctx, int chunks, int n_past, int 
 
 // yzma_mtmd_default_marker copies the marker that mtmd uses when a projector
 // does not set its own.
+// yzma_mtmd_helper_get_n_tokens gives the number of tokens of a chunk list.
+int yzma_mtmd_helper_get_n_tokens(int chunks) {
+    mtmd_input_chunks * list = chunk_lists.get(chunks);
+    if (list == nullptr) {
+        set_error("invalid chunks handle %d", chunks);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) mtmd_helper_get_n_tokens(list);
+}
+
+// yzma_mtmd_helper_get_n_pos gives the number of positions of a chunk list,
+// which differs from the number of tokens with M-RoPE.
+int yzma_mtmd_helper_get_n_pos(int chunks) {
+    mtmd_input_chunks * list = chunk_lists.get(chunks);
+    if (list == nullptr) {
+        set_error("invalid chunks handle %d", chunks);
+        return YZMA_ERR_HANDLE;
+    }
+    return (int) mtmd_helper_get_n_pos(list);
+}
+
 int yzma_mtmd_default_marker(char * buf, int cap) {
     return copy_text(mtmd_default_marker(), buf, cap);
 }
@@ -2855,6 +2935,22 @@ int yzma_mtmd_input_chunk_copy(int chunk) {
     mtmd_input_chunk * copy = mtmd_input_chunk_copy(c);
     if (copy == nullptr) {
         set_error("cannot copy chunk %d", chunk);
+        return YZMA_ERR_ALLOC;
+    }
+    return chunks_one.add(copy);
+}
+
+// yzma_mtmd_input_chunk_get_placeholder gives a copy of a chunk without the
+// image or audio data, which the caller owns and frees.
+int yzma_mtmd_input_chunk_get_placeholder(int chunk) {
+    mtmd_input_chunk * c = chunks_one.get(chunk);
+    if (c == nullptr) {
+        set_error("invalid chunk handle %d", chunk);
+        return YZMA_ERR_HANDLE;
+    }
+    mtmd_input_chunk * copy = mtmd_input_chunk_get_placeholder(c);
+    if (copy == nullptr) {
+        set_error("cannot make a placeholder of chunk %d", chunk);
         return YZMA_ERR_ALLOC;
     }
     return chunks_one.add(copy);
