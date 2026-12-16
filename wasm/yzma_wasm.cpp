@@ -462,6 +462,42 @@ int yzma_model_load(const char * path, int n_gpu_layers) {
     return models.add(model);
 }
 
+// The fields of yzma_model_load_params, in this order. A new field goes at the
+// end, so an older caller still works.
+enum {
+    MP_N_GPU_LAYERS,
+    MP_VOCAB_ONLY,
+    MP_CHECK_TENSORS,
+    MP_COUNT,
+};
+
+// yzma_model_load_params loads a model with n fields in the order of the MP_
+// values. A field past n keeps the default of llama.cpp.
+int yzma_model_load_params(const char * path, const int32_t * values, int n) {
+    if (n < 0 || (n > 0 && values == nullptr)) {
+        set_error("invalid model parameters");
+        return YZMA_ERR_GENERIC;
+    }
+
+    llama_model_params params = llama_model_default_params();
+    if (n > MP_N_GPU_LAYERS) {
+        params.n_gpu_layers = values[MP_N_GPU_LAYERS];
+    }
+    if (n > MP_VOCAB_ONLY) {
+        params.vocab_only = values[MP_VOCAB_ONLY] != 0;
+    }
+    if (n > MP_CHECK_TENSORS) {
+        params.check_tensors = values[MP_CHECK_TENSORS] != 0;
+    }
+
+    llama_model * model = llama_model_load_from_file(path, params);
+    if (model == nullptr) {
+        set_error("cannot load model from %s", path);
+        return YZMA_ERR_LOAD;
+    }
+    return models.add(model);
+}
+
 void yzma_model_free(int model) {
     llama_model * m = models.take(model);
     if (m != nullptr) {
@@ -889,6 +925,127 @@ int yzma_context_new_kv(int model, int n_ctx, int n_batch, int n_ubatch, int n_t
                         int kv_unified, int n_outputs_max) {
     return context_new(model, n_ctx, n_batch, n_ubatch, n_threads, embeddings, pooling_type, n_seq_max, no_perf,
                        kv_unified, n_outputs_max);
+}
+
+// The fields of yzma_context_default_params and yzma_context_new_params, in
+// this order. A new field goes at the end, so an older caller still works.
+enum {
+    CP_N_CTX,
+    CP_N_BATCH,
+    CP_N_UBATCH,
+    CP_N_SEQ_MAX,
+    CP_N_OUTPUTS_MAX,
+    CP_N_THREADS,
+    CP_N_THREADS_BATCH,
+    CP_POOLING_TYPE,
+    CP_FLASH_ATTN_TYPE,
+    CP_TYPE_K,
+    CP_TYPE_V,
+    CP_EMBEDDINGS,
+    CP_OFFLOAD_KQV,
+    CP_NO_PERF,
+    CP_OP_OFFLOAD,
+    CP_SWA_FULL,
+    CP_KV_UNIFIED,
+    CP_COUNT,
+};
+
+// yzma_context_default_params writes up to n fields of the default context
+// parameters into out, and gives the number of fields that the shim knows.
+int yzma_context_default_params(int32_t * out, int n) {
+    const llama_context_params p = llama_context_default_params();
+    const int32_t values[CP_COUNT] = {
+        (int32_t) p.n_ctx,
+        (int32_t) p.n_batch,
+        (int32_t) p.n_ubatch,
+        (int32_t) p.n_seq_max,
+        (int32_t) p.n_outputs_max,
+        p.n_threads,
+        p.n_threads_batch,
+        (int32_t) p.pooling_type,
+        (int32_t) p.flash_attn_type,
+        (int32_t) p.type_k,
+        (int32_t) p.type_v,
+        p.embeddings ? 1 : 0,
+        p.offload_kqv ? 1 : 0,
+        p.no_perf ? 1 : 0,
+        p.op_offload ? 1 : 0,
+        p.swa_full ? 1 : 0,
+        p.kv_unified ? 1 : 0,
+    };
+    for (int i = 0; i < n && i < CP_COUNT; i++) {
+        out[i] = values[i];
+    }
+    return CP_COUNT;
+}
+
+// yzma_context_new_params makes a context from n fields in the order of the
+// CP_ values. A field past n keeps the default of llama.cpp, and so does a
+// size or a thread count below one.
+int yzma_context_new_params(int model, const int32_t * values, int n) {
+    llama_model * m = models.get(model);
+    if (m == nullptr) {
+        set_error("invalid model handle %d", model);
+        return YZMA_ERR_HANDLE;
+    }
+    if (n < 0 || (n > 0 && values == nullptr)) {
+        set_error("invalid context parameters");
+        return YZMA_ERR_GENERIC;
+    }
+
+    int32_t v[CP_COUNT];
+    yzma_context_default_params(v, CP_COUNT);
+    for (int i = 0; i < n && i < CP_COUNT; i++) {
+        v[i] = values[i];
+    }
+
+    for (int t : { CP_TYPE_K, CP_TYPE_V }) {
+        if (v[t] < 0 || v[t] >= GGML_TYPE_COUNT) {
+            set_error("invalid cache type %d", v[t]);
+            return YZMA_ERR_GENERIC;
+        }
+    }
+
+    llama_context_params params = llama_context_default_params();
+    if (v[CP_N_CTX] > 0) {
+        params.n_ctx = (uint32_t) v[CP_N_CTX];
+    }
+    if (v[CP_N_BATCH] > 0) {
+        params.n_batch = (uint32_t) v[CP_N_BATCH];
+    }
+    if (v[CP_N_UBATCH] > 0) {
+        params.n_ubatch = (uint32_t) v[CP_N_UBATCH];
+    }
+    if (v[CP_N_SEQ_MAX] > 0) {
+        params.n_seq_max = (uint32_t) v[CP_N_SEQ_MAX];
+    }
+    if (v[CP_N_OUTPUTS_MAX] > 0) {
+        params.n_outputs_max = (uint32_t) v[CP_N_OUTPUTS_MAX];
+    }
+    if (v[CP_N_THREADS] > 0) {
+        params.n_threads       = v[CP_N_THREADS];
+        params.n_threads_batch = v[CP_N_THREADS];
+    }
+    if (v[CP_N_THREADS_BATCH] > 0) {
+        params.n_threads_batch = v[CP_N_THREADS_BATCH];
+    }
+    params.pooling_type    = (enum llama_pooling_type) v[CP_POOLING_TYPE];
+    params.flash_attn_type = (enum llama_flash_attn_type) v[CP_FLASH_ATTN_TYPE];
+    params.type_k          = (enum ggml_type) v[CP_TYPE_K];
+    params.type_v          = (enum ggml_type) v[CP_TYPE_V];
+    params.embeddings      = v[CP_EMBEDDINGS] != 0;
+    params.offload_kqv     = v[CP_OFFLOAD_KQV] != 0;
+    params.no_perf         = v[CP_NO_PERF] != 0;
+    params.op_offload      = v[CP_OP_OFFLOAD] != 0;
+    params.swa_full        = v[CP_SWA_FULL] != 0;
+    params.kv_unified      = v[CP_KV_UNIFIED] != 0;
+
+    llama_context * ctx = llama_init_from_model(m, params);
+    if (ctx == nullptr) {
+        set_error("cannot make a context for model %d", model);
+        return YZMA_ERR_LOAD;
+    }
+    return contexts.add(ctx);
 }
 
 void yzma_context_free(int ctx) {
