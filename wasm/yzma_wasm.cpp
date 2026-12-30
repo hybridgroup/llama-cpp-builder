@@ -1669,95 +1669,6 @@ int yzma_vocab_get_suppress_tokens(int vocab, int * out, int cap) {
 // inference
 //
 
-// yzma_decode runs one batch of tokens through the model. The positions of the
-// tokens come from the state of the context, the same as llama_batch_get_one.
-int yzma_decode(int ctx, const int * tokens, int n_tokens) {
-    llama_context * c = contexts.get(ctx);
-    if (c == nullptr) {
-        set_error("invalid context handle %d", ctx);
-        return YZMA_ERR_HANDLE;
-    }
-    llama_batch batch = llama_batch_get_one((llama_token *) tokens, n_tokens);
-    const int rc = llama_decode(c, batch);
-    if (rc != 0) {
-        set_error("llama_decode returned %d", rc);
-    }
-    return rc;
-}
-
-int yzma_encode(int ctx, const int * tokens, int n_tokens) {
-    llama_context * c = contexts.get(ctx);
-    if (c == nullptr) {
-        set_error("invalid context handle %d", ctx);
-        return YZMA_ERR_HANDLE;
-    }
-    llama_batch batch = llama_batch_get_one((llama_token *) tokens, n_tokens);
-    const int rc = llama_encode(c, batch);
-    if (rc != 0) {
-        set_error("llama_encode returned %d", rc);
-    }
-    return rc;
-}
-
-// run_batch makes a llama_batch out of the parallel arrays that the Go side
-// wrote into the memory of the module, and then decodes or encodes it.
-//
-// llama_batch keeps seq_id as an array of pointers, one for each token, and a
-// pointer to an array of pointers cannot cross the boundary. The Go side thus
-// sends one flat array of n_tokens * n_seq_max identifiers, and this makes the
-// pointers into it. The arrays stay the property of the Go side: llama.cpp
-// reads them during the call and keeps none of them.
-static int run_batch(int ctx, const int * tokens, const int * pos, const int * n_seq_id,
-                     const int * seq_ids, int n_seq_max, const signed char * logits,
-                     int n_tokens, bool encode) {
-    llama_context * c = contexts.get(ctx);
-    if (c == nullptr) {
-        set_error("invalid context handle %d", ctx);
-        return YZMA_ERR_HANDLE;
-    }
-    if (n_tokens <= 0 || n_seq_max <= 0) {
-        set_error("a batch needs a minimum of one token and one sequence, got %d and %d",
-                  n_tokens, n_seq_max);
-        return YZMA_ERR_GENERIC;
-    }
-
-    // llama_batch_init makes room for one pointer more than the number of
-    // tokens and leaves the last one empty. Do the same here.
-    std::vector<llama_seq_id *> seq_ptrs((size_t) n_tokens + 1, nullptr);
-    for (int i = 0; i < n_tokens; i++) {
-        seq_ptrs[(size_t) i] = (llama_seq_id *) seq_ids + (size_t) i * (size_t) n_seq_max;
-    }
-
-    llama_batch batch = {};
-    batch.n_tokens = n_tokens;
-    batch.token    = (llama_token *) tokens;
-    batch.pos      = (llama_pos *) pos;
-    batch.n_seq_id = (int32_t *) n_seq_id;
-    batch.seq_id   = seq_ptrs.data();
-    batch.logits   = (int8_t *) logits;
-
-    const int rc = encode ? llama_encode(c, batch) : llama_decode(c, batch);
-    if (rc != 0) {
-        set_error("llama_%s returned %d", encode ? "encode" : "decode", rc);
-    }
-    return rc;
-}
-
-// yzma_decode_batch runs a batch that carries the position, the sequences, and
-// the logit flag of each token. yzma_decode is the same call for a batch of one
-// sequence whose positions continue from the state of the context.
-int yzma_decode_batch(int ctx, const int * tokens, const int * pos, const int * n_seq_id,
-                      const int * seq_ids, int n_seq_max, const signed char * logits,
-                      int n_tokens) {
-    return run_batch(ctx, tokens, pos, n_seq_id, seq_ids, n_seq_max, logits, n_tokens, false);
-}
-
-int yzma_encode_batch(int ctx, const int * tokens, const int * pos, const int * n_seq_id,
-                      const int * seq_ids, int n_seq_max, const signed char * logits,
-                      int n_tokens) {
-    return run_batch(ctx, tokens, pos, n_seq_id, seq_ids, n_seq_max, logits, n_tokens, true);
-}
-
 // process_batch makes a llama_batch_ext and runs llama_process. pos has n_pos
 // positions for each entry, 1 or 4. A token of -1 is an entry with no token.
 // span is the pool span id of each entry, 0 is none. span_types[k - 1] is the
@@ -1869,6 +1780,90 @@ static int process_batch(int ctx, int type, const int * tokens, const int * pos,
         set_error("llama_process returned %d", rc);
     }
     return rc;
+}
+
+// check_tokens refuses a token below 0. process_batch takes -1 as an entry with
+// no token, but yzma_decode and yzma_encode need a token in each entry.
+static bool check_tokens(const int * tokens, int n_tokens) {
+    for (int i = 0; i < n_tokens; i++) {
+        if (tokens[i] < 0) {
+            set_error("entry %d has the invalid token %d", i, tokens[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+// run_tokens runs tokens in sequence 0. The positions continue from the memory
+// of the context, and only the last token has an output.
+static int run_tokens(int ctx, enum llama_process_type type, const int * tokens, int n_tokens) {
+    llama_context * c = contexts.get(ctx);
+    if (c == nullptr) {
+        set_error("invalid context handle %d", ctx);
+        return YZMA_ERR_HANDLE;
+    }
+    if (n_tokens <= 0) {
+        set_error("a batch needs a minimum of one token, got %d", n_tokens);
+        return YZMA_ERR_GENERIC;
+    }
+    if (!check_tokens(tokens, n_tokens)) {
+        return YZMA_ERR_GENERIC;
+    }
+
+    const size_t n = (size_t) n_tokens;
+    const llama_pos first = llama_memory_seq_pos_max(llama_get_memory(c), 0) + 1;
+
+    std::vector<int> pos(n);
+    for (size_t i = 0; i < n; i++) {
+        pos[i] = first + (int) i;
+    }
+    const std::vector<int> n_seq_id(n, 1);
+    const std::vector<int> seq_ids(n, 0);
+    std::vector<signed char> outputs(n, 0);
+    outputs[n - 1] = 1;
+
+    return process_batch(ctx, type, tokens, pos.data(), 1, n_seq_id.data(), seq_ids.data(), 1,
+                         outputs.data(), nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                         n_tokens);
+}
+
+// yzma_decode runs one batch of tokens through the model. The positions of the
+// tokens come from the state of the context.
+int yzma_decode(int ctx, const int * tokens, int n_tokens) {
+    return run_tokens(ctx, LLAMA_PROCESS_TYPE_DECODE, tokens, n_tokens);
+}
+
+int yzma_encode(int ctx, const int * tokens, int n_tokens) {
+    return run_tokens(ctx, LLAMA_PROCESS_TYPE_ENCODE, tokens, n_tokens);
+}
+
+// run_batch runs the parallel arrays that the Go side wrote into the memory of
+// the module. seq_ids has n_tokens * n_seq_max values.
+static int run_batch(int ctx, enum llama_process_type type, const int * tokens, const int * pos,
+                     const int * n_seq_id, const int * seq_ids, int n_seq_max,
+                     const signed char * logits, int n_tokens) {
+    if (!check_tokens(tokens, n_tokens)) {
+        return YZMA_ERR_GENERIC;
+    }
+    return process_batch(ctx, type, tokens, pos, 1, n_seq_id, seq_ids, n_seq_max, logits, nullptr,
+                         nullptr, nullptr, 0, nullptr, nullptr, nullptr, n_tokens);
+}
+
+// yzma_decode_batch runs a batch that carries the position, the sequences, and
+// the logit flag of each token. yzma_decode is the same call for a batch of one
+// sequence whose positions continue from the state of the context.
+int yzma_decode_batch(int ctx, const int * tokens, const int * pos, const int * n_seq_id,
+                      const int * seq_ids, int n_seq_max, const signed char * logits,
+                      int n_tokens) {
+    return run_batch(ctx, LLAMA_PROCESS_TYPE_DECODE, tokens, pos, n_seq_id, seq_ids, n_seq_max,
+                     logits, n_tokens);
+}
+
+int yzma_encode_batch(int ctx, const int * tokens, const int * pos, const int * n_seq_id,
+                      const int * seq_ids, int n_seq_max, const signed char * logits,
+                      int n_tokens) {
+    return run_batch(ctx, LLAMA_PROCESS_TYPE_ENCODE, tokens, pos, n_seq_id, seq_ids, n_seq_max,
+                     logits, n_tokens);
 }
 
 // yzma_process makes a llama_batch_ext out of the same arrays as yzma_decode_batch
@@ -2722,7 +2717,7 @@ int yzma_mtmd_tokenize(int mctx, int chunks, const char * text, int text_len,
 }
 
 // yzma_mtmd_helper_eval_chunks runs every chunk through the model: the text
-// with llama_decode, and the media through the projector first. It returns the
+// with llama_process, and the media through the projector first. It returns the
 // position after the last chunk.
 int yzma_mtmd_helper_eval_chunks(int mctx, int ctx, int chunks, int n_past, int seq_id,
                                  int n_batch, int logits_last) {
